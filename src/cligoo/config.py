@@ -47,6 +47,7 @@ _FLAT_TO_TOML: dict[str, tuple[str, str]] = {
     "transfer_workers": ("session", "transfer_workers"),
     "graphql_url": ("api", "graphql_url"),
     "timeout": ("api", "timeout"),
+    "api_min_interval": ("api", "api_min_interval"),
     "debug": ("api", "debug"),
     "auto_relogin": ("session", "auto_relogin"),
     "default_upload_dir": ("session", "default_upload_dir"),
@@ -201,6 +202,15 @@ def get_transfer_workers() -> int:
         return max(1, int(value))
     except (TypeError, ValueError):
         return 20
+
+
+def get_api_min_interval() -> float:
+    """Return the minimum seconds between Degoo API calls: env var > config file > 0 (no pacing)."""
+    value = os.environ.get("CLIGOO_API_MIN_INTERVAL") or load_config().get("api_min_interval", 0)
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def get_api_timeout() -> float:

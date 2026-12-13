@@ -716,6 +716,7 @@ Degoo sessions carry over automatically.
 graphql_url   = ""                            # GraphQL endpoint override (leave blank for default)
 api_key       = "da2-vs6twz5vnjdavpqndtbzg3prra"  # AppSync key override (env DEGOO_API_KEY takes precedence)
 timeout       = 60                            # HTTP timeout in seconds
+api_min_interval = 0                          # Min seconds between API calls (env CLIGOO_API_MIN_INTERVAL)
 debug         = false                         # Verbose HTTP request/response logging
 
 [session]
@@ -743,6 +744,7 @@ standalone_nav = false                        # Allow cd/pwd outside the shell (
 | `graphql_url` | *(built-in)* | Override the GraphQL endpoint |
 | `api_key` | *(built-in)* | AppSync client key override. `DEGOO_API_KEY` env var takes precedence |
 | `timeout` | `60` | HTTP timeout in seconds for all API requests |
+| `api_min_interval` | `0` | Minimum seconds between GraphQL calls, shared by all workers (e.g. `2` = at most 30 calls a minute). `CLIGOO_API_MIN_INTERVAL` env var takes precedence. Degoo answers bursts with 429; calls are retried with backoff, and after 8 refusals in a row the command stops sending requests |
 | `debug` | `false` | Log every request URL and response status to stderr |
 
 **`[session]` section**

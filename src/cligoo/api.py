@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Generator, Optional
@@ -51,6 +52,10 @@ class DegooAPIError(Exception):
     """Raised when the Degoo API returns an error."""
 
 
+class DegooRateLimitError(DegooAPIError):
+    """Degoo kept answering 429 Too Many Requests; further calls from this client are refused."""
+
+
 class DegooAlreadyExistsError(DegooAPIError):
     """Raised when Degoo reports the file already exists (deduplication)."""
 
@@ -92,13 +97,18 @@ class DegooClient:
         graphql_url: str | None = None,
         debug: bool | None = None,
     ) -> None:
-        from .config import get_api_debug, get_api_timeout, get_graphql_url
+        from .config import get_api_debug, get_api_min_interval, get_api_timeout, get_graphql_url
 
         self._explicit_token = token  # None → use get_token() dynamically
         self._token = token
         self._timeout = timeout if timeout is not None else get_api_timeout()
         self._graphql_url = graphql_url or get_graphql_url() or GRAPHQL_URL
         self._debug = debug if debug is not None else get_api_debug()
+        # Optional pacing: at most one GraphQL call per ``_min_interval`` seconds, shared by all threads.
+        self._min_interval = get_api_min_interval()
+        self._pace_lock = threading.Lock()
+        self._next_call = 0.0
+        self._rate_limited = False
 
         # Copy DEFAULT_HEADERS so httpx normalisation (lower-casing keys etc.)
         # never mutates the shared module-level dict.
@@ -156,6 +166,16 @@ class DegooClient:
             raise DegooAPIError(str(exc)) from exc
         return self._token
 
+    def _pace(self) -> None:
+        """Wait until at least ``_min_interval`` seconds have passed since the previous call."""
+        if self._min_interval <= 0:
+            return
+        with self._pace_lock:
+            wait = self._next_call - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self._next_call = time.monotonic() + self._min_interval
+
     def _gql(self, query: str, variables: dict[str, Any] | None = None, operation: str | None = None) -> Any:
         """Send a GraphQL request and return the ``data`` payload."""
         variables = variables or {}
@@ -165,7 +185,20 @@ class DegooClient:
         if operation:
             body["operationName"] = operation
 
-        resp = self._http.post(self._graphql_url, json=body)
+        # Degoo answers bursts with 429 Too Many Requests: wait and retry (honouring Retry-After).
+        # If it is still refusing after 8 attempts, stop this client from sending anything more.
+        if self._rate_limited:
+            raise DegooRateLimitError("Degoo is rate-limiting this account (429); stopped sending requests")
+        for attempt in range(8):
+            self._pace()
+            resp = self._http.post(self._graphql_url, json=body)
+            if resp.status_code != 429:
+                break
+            retry_after = resp.headers.get("Retry-After", "")
+            time.sleep(float(retry_after) if retry_after.isdigit() else min(2**attempt, 60))
+        else:
+            self._rate_limited = True
+            raise DegooRateLimitError("Degoo is rate-limiting this account (429); stopped sending requests")
         resp.raise_for_status()
         payload = resp.json()
 
@@ -598,8 +631,9 @@ class DegooClient:
         form_data["signature"] = auth_data["Signature"]
         # GCS key format (required by the policy): {KeyPrefix}{ext}/{checksum}.{ext}
         # e.g. "ADfzPh/6tnxDg/pdf/ChQVgjMd4f9UAnRnJNB8-dCTOpsPLBAA.pdf"
-        ext = Path(filename).suffix.lstrip(".").lower() or "bin"
-        form_data["key"] = f"{key_prefix}{ext}/{checksum}.{ext}"
+        ext = Path(filename).suffix.lstrip(".").lower()
+        # Degoo's policy files extension-less uploads under "unknown/" with no suffix
+        form_data["key"] = f"{key_prefix}{ext}/{checksum}.{ext}" if ext else f"{key_prefix}unknown/{checksum}"
         form_data["Content-Type"] = content_type
         if auth_data.get("ACL"):
             form_data["acl"] = auth_data["ACL"]
