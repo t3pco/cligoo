@@ -1347,14 +1347,7 @@ def _upload_one(
         progress.remove_task(task_id)
         raise  # re-raise so caller counts it as skipped
     except DegooAPIError as e:
-        msg = str(e)
-        # HTTP 4xx from GCS (403 AccessDenied, 400 InvalidPolicyDocument, etc.)
-        # means the storage policy rejected this file type — skip rather than fail.
-        if any(s in msg for s in ("HTTP 4", "AccessDenied", "Policy Condition", "InvalidPolicy")):
-            if overall_advance is not None:
-                overall_advance(file_size - last[0])
-            progress.remove_task(task_id)
-            raise DegooAlreadyExistsError(msg) from e  # sentinel: count as skipped
+        # A storage-policy rejection (HTTP 4xx from GCS) means the file is NOT in Degoo: report it as a failure.
         progress.remove_task(task_id)
         raise RuntimeError(str(e)) from e
 
@@ -1430,6 +1423,11 @@ def _collect_upload_tasks(
     # Fall back to listing the parent (works when parent is a real Cat=2 folder)
     if new_folder is None:
         new_folder = client.resolve_path_under(actual_parent_id, local_dir.name)
+    # A freshly created folder can take a few seconds to appear in its parent's listing.
+    deadline = time.monotonic() + 30
+    while new_folder is None and not folder_existed and time.monotonic() < deadline:
+        time.sleep(2)
+        new_folder = client.resolve_path_under(actual_parent_id, local_dir.name)
 
     if new_folder is None:
         if folder_existed:
@@ -1457,6 +1455,11 @@ def _collect_upload_tasks(
             (_log_console or console).print(f"  [dim]skip[/dim] {entry.name}")
             continue
         if entry.is_dir(follow_symlinks=False):
+            # Degoo never turns an empty folder into a real one, and every mkdir is an API call
+            # (bursts get 429s), so skip folders that contain no files at any depth.
+            if not any(files for _, _, files in _os.walk(entry.path)):
+                (_log_console or console).print(f"  [dim]skip[/dim] {entry.name} [dim](empty folder)[/dim]")
+                continue
             tasks.extend(
                 _collect_upload_tasks(
                     client,
@@ -1681,12 +1684,23 @@ def _collect_download_tasks(
 
     tasks: list[tuple[str, str, Path, int]] = []
     try:
-        children = client.list_dir(folder_id)
+        # limit=None paginates every child; the default page size would silently drop items past 100.
+        children = client.list_dir(folder_id, limit=None)
     except DegooAPIError as e:
         _err(f"Could not list {folder_name}: {e}")
         return tasks
 
+    # Degoo leaves the 0-byte placeholder of a new folder next to the real folder of the same name.
+    real_folders = {item["Name"] for item in children if client.is_folder(item)}
+
     for item in children:
+        if (
+            not client.is_folder(item)
+            and item["Name"] in real_folders
+            and str(item.get("Size") or "0") == "0"
+            and not item.get("URL")
+        ):
+            continue
         if client.is_folder(item):
             tasks.extend(
                 _collect_download_tasks(
@@ -1762,7 +1776,8 @@ def download(
         # Treat as folder if: Category is a folder type, OR item has no download
         # URL (Degoo sometimes returns Category=Document for folders created via
         # the API when the inferred type doesn't match FOLDER_CATEGORIES).
-        looks_like_folder = client.is_folder(item) or not item.get("URL")
+        has_size = str(item.get("Size") or "0") not in ("", "0")
+        looks_like_folder = client.is_folder(item) or (not item.get("URL") and not has_size)
         if looks_like_folder:
             if not recursive:
                 _err(f"{item_arg} is a folder — use -r / --recursive to download it")
